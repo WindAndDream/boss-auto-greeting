@@ -105,8 +105,9 @@
     customApiHeaders: '',
     customApiBody: '',
     customApiResponsePath: '',
-    // 自动化策略：跳过已沟通、采集记录、返回列表后是否允许刷新、等待/重试/数量上限。
+    // 自动化策略：跳过已沟通和立即网申岗位、采集记录、返回列表后是否允许刷新、等待/重试/数量上限。
     skipContacted: true,
+    skipDirectPost: true,
     collectGreetedJobs: true,
     ignoreListRefresh: true,
     // 当前列表扫完后是否整页刷新续跑；刷新次数上限 0 表示不限制。
@@ -1494,6 +1495,7 @@
         bossOnline,
         bossAvatar: pickFirstString(rawJob, ['bossAvatar']),
         bossCertificated: Boolean(rawJob.bossCert || rawJob.bossCertificated),
+        atsDirectPost: rawJob.atsDirectPost === true,
         city,
         experience,
         degree,
@@ -2664,10 +2666,13 @@
 
           <section class="za-section" data-feature-section="strategy">
             <h3>运行策略</h3>
-            <label class="za-check"><input data-field="skipContacted" type="checkbox"> 跳过已沟通 HR</label>
-            <label class="za-check"><input data-field="collectGreetedJobs" type="checkbox"> 收集已打招呼岗位信息</label>
-            <label class="za-check"><input data-field="ignoreListRefresh" type="checkbox"> 无视列表刷新</label>
-            <label class="za-check"><input data-field="autoRefreshOnExhausted" type="checkbox"> 列表耗尽后自动刷新</label>
+            <div class="za-strategy-checks">
+              <label class="za-check"><input data-field="skipContacted" type="checkbox"> 跳过已沟通 HR</label>
+              <label class="za-check"><input data-field="skipDirectPost" type="checkbox"> 跳过立即网申岗位</label>
+              <label class="za-check"><input data-field="collectGreetedJobs" type="checkbox"> 收集已打招呼岗位信息</label>
+              <label class="za-check"><input data-field="ignoreListRefresh" type="checkbox"> 无视列表刷新</label>
+              <label class="za-check"><input data-field="autoRefreshOnExhausted" type="checkbox"> 列表耗尽后自动刷新</label>
+            </div>
             <div class="za-grid-2">
               <label>最小间隔(秒)<input data-field="delayMin" type="number" min="1" step="1"></label>
               <label>最大间隔(秒)<input data-field="delayMax" type="number" min="1" step="1"></label>
@@ -4314,7 +4319,7 @@
           listState: getDebugListState(),
         });
 
-        // 公司筛选、黑名单和已沟通跳过都在点击沟通前完成，减少无意义的详情页/聊天页跳转。
+        // 公司筛选、黑名单、立即网申和已沟通跳过都在点击沟通前完成。
         if (!companyMatches(job.company || domInfo.company)) {
           RunState.patch(buildProcessedJobPatch(currentState, job, domInfo, captureJobListPosition(job)));
           continue;
@@ -4324,6 +4329,10 @@
         if (blacklistDecision) {
           await this.skipCompanyBlacklist(job, cursorIndex, blacklistDecision, domInfo);
           return 'processed';
+        }
+
+        if (config.skipDirectPost && isDirectPostJob(job)) {
+          return this.skipDirectPostJob(job, cursorIndex, domInfo);
         }
 
         if (config.skipContacted && ContactedIndex.has(job)) {
@@ -4343,6 +4352,32 @@
       }
 
       return 'done';
+    },
+
+    // ATS 直投岗位显示“立即网申”，无法进入聊天页；记录后推进列表游标。
+    async skipDirectPostJob(job, cursorIndex, domInfo) {
+      UI.setStatus(`立即网申岗位，跳过：${job.jobName || ''} / ${job.company || ''}`, 'warn');
+      logDebugEvent('skip_direct_post', {
+        cursorIndex,
+        job: summarizeJobForDebug(job),
+      }, 'warn');
+      await Database.saveJobRecord(job, {
+        status: 'skipped_direct_post',
+        listIndex: cursorIndex,
+        skippedAt: nowIso(),
+        skipReason: 'ats_direct_post',
+        pageUrl: location.href,
+      });
+      const state = RunState.load() || {};
+      const scanKey = getJobScanKey(job, domInfo);
+      RunState.patch(buildProcessedJobPatch(
+        Object.assign({}, state, { pendingJobKey: scanKey || state.pendingJobKey || '' }),
+        job,
+        domInfo,
+        Object.assign(captureJobListPosition(job), { pendingJobKey: '' }),
+      ));
+      scrollAheadByJobKey(scanKey);
+      return 'processed';
     },
 
     // 公司黑名单命中时记录跳过原因并推进游标；该状态不会加入已沟通判重集合。
@@ -8160,6 +8195,12 @@
     return companyTextMatches(company, config.companyFilterMode, value);
   }
 
+  // 列表接口的 atsDirectPost 明确标识 ATS 直投（详情按钮为“立即网申”）。
+  function isDirectPostJob(job) {
+    return Boolean(job && (job.atsDirectPost === true ||
+      (job.rawJob && job.rawJob.atsDirectPost === true)));
+  }
+
   // 收集岗位上可用于黑名单匹配的公司名，详情补全后会包含全称/简称。
   function getCompanyMatchCandidates(job, fallbackCompany) {
     const values = [
@@ -8357,6 +8398,7 @@
       recruitmentCountDesc: job.recruitmentCountDesc,
       positionCode: job.positionCode,
       jobType: job.jobType,
+      atsDirectPost: isDirectPostJob(job),
       jobStatusDesc: job.jobStatusDesc,
       showSkills: Array.isArray(job.showSkills) ? job.showSkills.slice() : [],
       companyLogo: job.companyLogo,
@@ -9752,6 +9794,17 @@
         align-items: center;
         gap: 6px;
         margin-bottom: 8px;
+      }
+      #zhipin-auto-greeting-root .za-strategy-checks {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px 12px;
+        margin-bottom: 8px;
+      }
+      #zhipin-auto-greeting-root .za-strategy-checks .za-check {
+        min-width: 0;
+        align-items: flex-start;
+        margin-bottom: 0;
       }
       #zhipin-auto-greeting-root input[type="checkbox"],
       #zhipin-auto-greeting-root input[type="radio"] {
