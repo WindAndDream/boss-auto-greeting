@@ -4444,8 +4444,13 @@
         { includeHtml: false, forceApiFetch: true },
       );
       if (apiDetail) job = mergeJobInfo(job, apiDetail);
-      // 接口详情先补全岗位 ID，再等待右侧标题和对应沟通按钮稳定，防止误点上一张卡片的残留按钮。
-      const detailReady = await waitForJobCommunicationDetail(job, getWaitTimeout() * 1000);
+      // 列表未识别出网申时，同一详情面板里的网申按钮也可以触发跳过。
+      const detailReady = await waitForJobCommunicationDetail(job, getWaitTimeout() * 1000, {
+        allowDirectPost: config.skipDirectPost,
+      });
+      if (detailReady.directPostButton) {
+        return this.skipDirectPostJob(mergeJobInfo(job, detailReady.detail), cursorIndex, cardDomInfo);
+      }
       const chatButton = detailReady.chatButton;
       const domDetail = detailReady.detail;
       const buttonText = normalizeText(chatButton.innerText || chatButton.textContent || '');
@@ -5900,9 +5905,7 @@
   }
 
   // 从右侧岗位详情 DOM 读取可见信息，作为详情接口缺失时的补充。
-  function extractDetailInfo() {
-    const root = Array.from(document.querySelectorAll('.job-detail-box'))
-      .find((element) => isVisible(element));
+  function extractDetailInfo(root = getVisibleJobDetailBox()) {
     if (!root) return {};
 
     const detail = {};
@@ -6384,6 +6387,7 @@
       'recruitmentCountDesc',
       'positionCode',
       'jobType',
+      'atsDirectPost',
       'jobStatusDesc',
       'showSkills',
       'companyLogo',
@@ -6457,23 +6461,31 @@
     return merged;
   }
 
-  // 岗位卡片切换后，必须确认右侧详情标题和沟通按钮都属于目标岗位，避免误点上一条残留详情。
-  function getJobCommunicationDetailReady(job) {
-    const detail = extractDetailInfo();
+  // 对齐目标岗位与右侧详情。只在允许跳过或恢复列表时接受网申按钮。
+  function getJobCommunicationDetailReady(job, allowDirectPost) {
+    const root = getVisibleJobDetailBox();
+    const detail = extractDetailInfo(root);
     if (!detail || !detail.jobName || !areComparableTextsCompatible(job && job.jobName, detail.jobName)) return null;
     const chatButton = findChatButton(job);
-    if (!chatButton) return null;
-    return { detail, chatButton };
+    if (chatButton) return { detail, chatButton };
+
+    // 网申和沟通共用按钮样式。网申回退只认当前详情标题下的精确文案。
+    if (!allowDirectPost || normalizeText(job && job.jobName) !== detail.jobName ||
+      !areComparableTextsCompatible(job.company, detail.company)) return null;
+    const directPostButton = Array.from(root.querySelectorAll('.job-detail-header a.op-btn.op-btn-chat'))
+      .find((element) => isVisible(element) && normalizeText(element.innerText || element.textContent) === '立即网申');
+    if (!directPostButton) return null;
+    return { detail: Object.assign(detail, { atsDirectPost: true }), directPostButton };
   }
 
-  // 要求“详情标题 + 公司 + 按钮身份”持续稳定一段时间，吸收 SPA 中旧详情响应晚到造成的瞬时回写。
-  function waitForJobCommunicationDetail(job, timeout, settleMs) {
-    const stableDuration = Math.max(0, Number(settleMs === undefined ? 300 : settleMs));
+  // 要求“详情标题 + 公司 + 按钮类型及身份”持续稳定，吸收 SPA 中旧详情响应晚到造成的瞬时回写。
+  function waitForJobCommunicationDetail(job, timeout, { settleMs = 300, allowDirectPost = false } = {}) {
+    const stableDuration = Math.max(0, Number(settleMs));
     let stableSince = 0;
     let stableIdentity = '';
     return waitFor(
       () => {
-        const ready = getJobCommunicationDetailReady(job);
+        const ready = getJobCommunicationDetailReady(job, allowDirectPost);
         if (!ready) {
           stableSince = 0;
           stableIdentity = '';
@@ -6481,11 +6493,13 @@
         }
 
         // 任一可识别字段发生变化都重新计时，只有整个详情组合稳定后才允许沟通。
+        const button = ready.chatButton || ready.directPostButton;
         const identity = [
           normalizeText(ready.detail && ready.detail.jobName),
           normalizeText(ready.detail && ready.detail.company),
-          normalizeText(ready.chatButton && ready.chatButton.getAttribute('ka')),
-          normalizeText(ready.chatButton && ready.chatButton.getAttribute('href')),
+          ready.directPostButton ? 'direct_post' : 'chat',
+          normalizeText(button.getAttribute('ka')),
+          normalizeText(button.getAttribute('href')),
         ].join('|');
         if (identity !== stableIdentity) {
           stableIdentity = identity;
@@ -7286,7 +7300,7 @@
     }
 
     let job = entry.job;
-    let ready = getJobCommunicationDetailReady(job);
+    let ready = getJobCommunicationDetailReady(job, true);
     let clicked = false;
     if (!ready) {
       // 当前详情仍属于旧列表时主动点击目标卡片，并用接口数据补齐强身份后再校验按钮。
@@ -7308,13 +7322,14 @@
     ready = await waitForJobCommunicationDetail(
       job,
       Math.max(3000, Number(timeout || getWaitTimeout() * 1000)),
-      650,
+      { settleMs: 650, allowDirectPost: true },
     );
     const result = {
       clicked,
       cardJobName: normalizeText(job.jobName),
       detailJobName: normalizeText(ready.detail && ready.detail.jobName),
-      buttonKa: normalizeText(ready.chatButton && ready.chatButton.getAttribute('ka')),
+      buttonKa: normalizeText((ready.chatButton || ready.directPostButton).getAttribute('ka')),
+      atsDirectPost: Boolean(ready.directPostButton),
     };
     logDebugEvent('job_expectation_detail_synchronized', { expected, result });
     return result;
@@ -7836,9 +7851,14 @@
       getPageObserverRoot();
   }
 
+  // 读取可见的详情容器，防止使用岗位切换时仍藏在页面中的旧详情。
+  function getVisibleJobDetailBox() {
+    return Array.from(document.querySelectorAll('.job-detail-box')).find(isVisible);
+  }
+
   // 监听右侧详情的稳定父容器，既能捕获内容更新，也能覆盖详情盒子被整体替换的情况。
   function getJobDetailObserverRoot() {
-    const detail = Array.from(document.querySelectorAll('.job-detail-box')).find(isVisible) ||
+    const detail = getVisibleJobDetailBox() ||
       document.querySelector('.job-detail-container, .job-detail-wrapper');
     return detail && detail.parentElement || detail || getPageObserverRoot();
   }
